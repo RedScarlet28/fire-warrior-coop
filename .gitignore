@@ -1,0 +1,16 @@
+# build output
+bin/
+obj/
+dist/
+# generated from the player's own game data (copyrighted game content)
+gen/
+levels/
+# decompiled game code and analysis databases (derived from the game, not ours to publish)
+decomp/
+*.rea-snapshot
+rtti_vtables.tsv
+# misc
+__pycache__/
+*.pyc
+*.log
+*.dmp
