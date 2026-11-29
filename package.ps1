@@ -1,7 +1,7 @@
 # package.ps1 - builds the release: CoopMod\dist\FW_Coop_<version>\ and a .zip of it.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File CoopMod\package.ps1 [-Version 0.5]
 # Contains only the mod's own files (proxy, launcher, release coop.ini, README) - no game files.
-param([string]$Version = '0.5')
+param([string]$Version = '0.6')
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
 & "$here\build.ps1"

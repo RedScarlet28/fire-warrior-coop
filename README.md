@@ -14,7 +14,7 @@ the campaign's NPCs, weapons, checkpoints and level flow between the players.
 
 ## Status
 
-Work in progress (release 0.5). Every claim here was tested with two copies of the game on one
+Work in progress (release 0.6). Every claim here was tested with two copies of the game on one
 PC (host + client). Testing between different machines is still to be done.
 
 Working:
@@ -25,7 +25,7 @@ Working:
 - The host simulates the NPCs; clients receive their position, animation, deaths and hits.
   NPC walking, shots and damage are synced.
 - Each player has their own weapons, including pickups (no shared weapon objects).
-- Remote players move and face the right way (gun orientation fix not yet confirmed in game).
+- Remote players move and face the right way, gun included.
 - Mission scripts run once per player; no frame-rate loss from duplicated scripts.
 - A launcher handles host / join, player name, windowed mode, level and debug options.
 
