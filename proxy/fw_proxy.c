@@ -8,7 +8,7 @@
  *       [coop] level=L01_a   host: replace the MP map in the launch packet with this level
  *                            (empty = keep the map chosen in the menu)
  *              console=1     admin console window (type "help")
- *              hotkeys=1     Ctrl+F6 noclip, Ctrl+F7 unlock doors, Ctrl+F9 god, Ctrl+F10 infinite ammo, Ctrl+F11 one-shot kill,
+ *              hotkeys=1     Ctrl+F5 collect keys, Ctrl+F6 noclip, Ctrl+F7 unlock doors, Ctrl+F9 god, Ctrl+F10 infinite ammo, Ctrl+F11 one-shot kill,
  *                            Ctrl+F12 print status (only while this copy's window has focus)
  *   - the host level override: 0x4DE097 in the cLaunchNetworkPacket constructor (FUN_004de050)
  *     calls the MP settings getter (FUN_0041f430) and copies the 0x90-byte settings block into
@@ -2101,8 +2101,95 @@ static void toggle_doors(void)
     say("locked doors: %s", v ? "UNLOCKED (every door opens, keys not needed)" : "normal");
     plog("door unlock %s", v ? "on" : "off");
 }
+/* Coloured keys. The single-player pickup handler (cAIPlayer slot 69, 0x46FB00) switches on the
+ * pickup type +0x11C and sends type 1 (cKeyPickup) to ctrl->vt[0x40] (0x46E770: ctrl+0x34+colour*4
+ * = pickup, runs the key's script desc+0x30 via pickup->vt[0xB4], HUD "picked up key"). The
+ * network handler (cAIMultiPlayer slot 69, 0x46BF60) only takes types 3..7, so keys (type 1) were never
+ * picked up in co-op. Hook its loop at 0x46BF80 (ebx pickup, esi controller): type 1 goes to
+ * key_touch. The first player to touch a key runs the full handler; every other player
+ * controller gets the key slot too. Ctrl+F5 / console "keys" collects every key in the level
+ * (pickup list 0x7D3010: [list+8] head, node [0] next, [8] object). */
+#define VT_KEY_PICKUP 0x681BBCu
+#define VT_AI_MP      0x67D174u
+#define KEY_MAX 64
+static DWORD g_key_taken[KEY_MAX], g_key_n, g_key_mis;
+static volatile LONG g_keys_req;
+typedef BYTE (__fastcall *key_recv_t)(DWORD ctrl, DWORD unused, DWORD pickup);
+static int key_is_taken(DWORD k)
+{
+    DWORD i, mis = rd(0x7BE7E0);
+    if (mis != g_key_mis) { g_key_mis = mis; g_key_n = 0; }
+    for (i = 0; i < g_key_n; i++) if (g_key_taken[i] == k) return 1;
+    return 0;
+}
+static int key_give(DWORD ctrl, DWORD k)
+{
+    DWORD mis = rd(0x7BE7E0), l3, desc, col, actor, j, fn;
+    if (!ctrl || !k || !mem_ok(k, 0x160) || rd(k) != VT_KEY_PICKUP || key_is_taken(k)) return 0;
+    if (!mem_ok(ctrl, 0x60) || rd(ctrl) != VT_AI_MP) return 0;
+    actor = rd(ctrl + 4);
+    if (!actor || !mem_ok(actor, 0x1B0) || (LONG)rd(actor + 0x1A8) <= 0) return 0;
+    desc = rd(k + 0x158);
+    if (!desc || !mem_ok(desc, 0x40) || (col = rd(desc + 0x38)) > 4) return 0;
+    if (g_key_n < KEY_MAX) g_key_taken[g_key_n++] = k;
+    fn = rd(rd(ctrl) + 0x40);
+    plog("key: %s key %08lX picked up by controller %08lX (actor %08lX) - key handler %08lX",
+         col == 0 ? "colour 0" : col == 1 ? "colour 1" : col == 2 ? "colour 2" : col == 3 ? "colour 3" : "colour 4", k, ctrl, actor, fn);
+    ((key_recv_t)(DWORD_PTR)fn)(ctrl, 0, k);
+    *(float *)(DWORD_PTR)(k + 0x130) = 1.0e9f;          /* not touchable again (0x4C7440 needs 0) */
+    l3 = mis ? rd(mis + 0x9C) : 0;
+    for (j = 0; l3 && j < 8; j++) {                       /* every other player holds the key too */
+        DWORD a = rd(l3 + 4 * j), c = a && mem_ok(a, 0x170) ? rd(a + 0x16C) : 0;
+        if (c && c != ctrl && mem_ok(c, 0x48) && rd(c) == VT_AI_MP) *(DWORD *)(DWORD_PTR)(c + 0x34 + col * 4) = k;
+    }
+    return 1;
+}
+static void __cdecl key_touch(DWORD ctrl, DWORD k)
+{
+    __try { key_give(ctrl, k); } __except (EXCEPTION_EXECUTE_HANDLER) { plog("key: exception while giving key %08lX", k); }
+}
+static __declspec(naked) void key_touch_hook(void)      /* 0x46BF80: ebx pickup, esi controller */
+{
+    __asm {
+        mov eax, [ebx+11Ch]
+        cmp eax, 1
+        jne not_key
+        pushad
+        push ebx
+        push esi
+        call key_touch
+        add esp, 8
+        popad
+        push 46BFCAh
+        ret
+    not_key:
+        push 46BF86h
+        ret
+    }
+}
+static void keys_request(void) { InterlockedExchange(&g_keys_req, 1); say("collecting every key in the level"); }
+static void keys_collect(void)                          /* game thread */
+{
+    DWORD mis, me, ctrl, head, n, guard = 0, got = 0, seen = 0;
+    if (!InterlockedExchange(&g_keys_req, 0)) return;
+    mis = rd(0x7BE7E0); me = mis ? rd(mis + 0x4F8) : 0; ctrl = me ? rd(me + 0x16C) : 0;
+    if (!ctrl) { say("keys: no local player"); return; }
+    head = rd(0x7D3010 + 8);
+    if (!head || !mem_ok(head, 12)) { say("keys: no pickup list"); return; }
+    for (n = rd(head); n && n != head && guard < 4096 && mem_ok(n, 12); n = rd(n), guard++) {
+        DWORD k = rd(n + 8);
+        if (k && mem_ok(k, 4) && rd(k) == VT_KEY_PICKUP) {
+            seen++;
+            __try { got += key_give(ctrl, k); } __except (EXCEPTION_EXECUTE_HANDLER) { plog("key: exception on %08lX", k); }
+        }
+    }
+    plog("keys: %lu key pickups in the level, %lu collected now", seen, got);
+    say("keys: %lu in the level, %lu collected now", seen, got);
+}
 static void install_fire_mode_calls(void)
 {
+    static const BYTE kt_old[6] = { 0x8B, 0x83, 0x1C, 0x01, 0x00, 0x00 };
+    install_jmp(0x46BF80, kt_old, 6, (void *)key_touch_hook, "co-op: coloured key pickups (network pickup handler skips type 1)");
     static const BYTE dl_old[6] = { 0x8A, 0x88, 0xAC, 0x01, 0x00, 0x00 };
     install_jmp(0x4C3E80, dl_old, 6, (void *)door_lock_hook, "locked doors: unlock toggle (Ctrl+F7)");
     static const BYTE sq_old[6] = { 0x56, 0x8B, 0xF1, 0x8A, 0x46, 0x0F };
@@ -2833,6 +2920,7 @@ static void game_thread_tick(void)
     static DWORD last;
     DWORD now = GetTickCount();
     do_teleport();
+    keys_collect();
     coop_tick(1);
     if (now - last >= 250) { last = now; ensure_netlist(); }
 }
@@ -3870,9 +3958,9 @@ static void admin_command(char *line)
     if (!cmd) return;
     plog("[admin] command: %s %s", cmd, arg ? arg : "");
     if (!_stricmp(cmd, "help")) {
-        say("commands: status | level <name>|off | levels | god | ammo | oneshot | doors | noclip | flags <hex>");
+        say("commands: status | level <name>|off | levels | god | ammo | oneshot | keys | doors | noclip | flags <hex>");
         say("          tp (to the other player) | up [m] | goto x y z | pos | npcdmg <x>");
-        say("hotkeys (this window focused): F5 tp, F6 up, Ctrl+F6 noclip, Ctrl+F7 doors, Ctrl+F9 god, Ctrl+F10 ammo, Ctrl+F11 oneshot, Ctrl+F12 status");
+        say("hotkeys (this window focused): F5 tp, F6 up, Ctrl+F5 keys, Ctrl+F6 noclip, Ctrl+F7 doors, Ctrl+F9 god, Ctrl+F10 ammo, Ctrl+F11 oneshot, Ctrl+F12 status");
         say("level: host only, set before you start the match (lobby -> start)");
         say("next | warp <level> | restart: host, during the match - both copies change level (Ctrl+F8 = next)");
     } else if (!_stricmp(cmd, "next") || !_stricmp(cmd, "restart")) {
@@ -3918,7 +4006,9 @@ static void admin_command(char *line)
         list_levels();
     } else if (!_stricmp(cmd, "noclip") || !_stricmp(cmd, "fly")) {
         toggle_noclip();
-    } else if (!_stricmp(cmd, "doors") || !_stricmp(cmd, "keys")) {
+    } else if (!_stricmp(cmd, "keys")) {
+        keys_request();
+    } else if (!_stricmp(cmd, "doors")) {
         toggle_doors();
     } else if (!_stricmp(cmd, "god")) {
         toggle_cheat(CHEAT_INVULNERABLE, "god");
@@ -4028,6 +4118,12 @@ static DWORD WINAPI hotkey_thread(LPVOID unused)
             int n7 = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_F7) & 0x8000) && our_window_focused();
             if (n7 && !w7) toggle_doors();
             w7 = n7;
+        }
+        {
+            static int w5c;
+            int n5c = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_F5) & 0x8000) && our_window_focused();
+            if (n5c && !w5c) keys_request();
+            w5c = n5c;
         }
         {
             static int w6c;

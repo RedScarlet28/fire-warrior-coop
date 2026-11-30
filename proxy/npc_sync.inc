@@ -54,7 +54,9 @@ static CRITICAL_SECTION g_ns_cs;
 static volatile LONG g_ns_ready;
 
 /* client side: two newest records per actor */
-typedef struct { DWORD hms; float rot[9], pos[3]; } ns_sample;
+/* hist samples carry the animation state too: the client shows the animation from the same
+ * moment as the (delayed) position, so legs stop / start with the body (no sliding) */
+typedef struct { DWORD hms; float rot[9], pos[3]; LONG a0, a1; float s0, s1; DWORD state; WORD flags; } ns_sample;
 #define NS_HIST 8
 typedef struct { ns_rec prev, cur; DWORD t_prev, t_cur; int have; WORD shots_done; int shots_init; DWORD dead_done;
                  LONG last_a0, last_a1; DWORD anim_actor;
@@ -68,6 +70,7 @@ static float g_ns_snap_iv = 50.0f;                 /* client: average ms between
 static LONG g_ns_delay = 100;                      /* client: render this many ms behind the host */
 static float g_ns_last_d[256][3];                  /* client: last per-apply displacement */
 static volatile LONG g_ns_rev_n, g_ns_clamp_n, g_ns_apply_n;
+static LONG g_ns_anim_delayed;                     /* client: applies that took the animation from history */
 static LONG g_ns_fps_frames; static DWORD g_ns_fps_ms;
 static volatile LONG g_ns_pass_n, g_ns_state_fix_n;
 static volatile LONG g_ns_drive_n, g_ns_drive_miss, g_ns_drive_fault;   /* client: actor updates run by the proxy */
@@ -436,6 +439,7 @@ static void ns_client_apply(DWORD a, int myidx)
     float rot[9], pos[3], t;
     float *m = (float *)(DWORD_PTR)(a + 4);
     int k;
+    LONG an0, an1; float sp0, sp1; DWORD st; WORD fl;
     if (idx < 0) return;
     EnterCriticalSection(&g_ns_cs);
     s = g_ns_slot[idx];
@@ -457,6 +461,7 @@ static void ns_client_apply(DWORD a, int myidx)
     if (*(BYTE *)(DWORD_PTR)(a + 0x1B0)) return;     /* dead here but not on the host: cannot revive */
     ns_strip_root_motion(a);
     *(LONG *)(DWORD_PTR)(a + 0x1A8) = s.cur.health;
+    an0 = s.cur.anim0; an1 = s.cur.anim1; sp0 = s.cur.aspd0; sp1 = s.cur.aspd1; st = s.cur.state; fl = s.cur.flags;
     if (s.hn >= 2 && g_ns_clock_off_set) {
         /* render 100 ms (two snapshots) behind the host, between the two samples around that time */
         DWORD rt = now - (DWORD)g_ns_clock_off - (DWORD)g_ns_delay;
@@ -477,6 +482,11 @@ static void ns_client_apply(DWORD a, int myidx)
             memcpy(ra.rot, A->rot, sizeof(ra.rot)); memcpy(ra.pos, A->pos, sizeof(ra.pos));
             memcpy(rb.rot, B->rot, sizeof(rb.rot)); memcpy(rb.pos, B->pos, sizeof(rb.pos));
             ns_lerp_rec(&ra, &rb, t, rot, pos);
+        }
+        {   /* animation from the sample nearest the shown moment */
+            const ns_sample *S = t < 0.5f ? A : B;
+            an0 = S->a0; an1 = S->a1; sp0 = S->s0; sp1 = S->s1; st = S->state; fl = S->flags;
+            g_ns_anim_delayed++;
         }
     } else {
         t = (s.have > 1 && s.t_cur > s.t_prev) ? (float)(now - s.t_cur) / (float)(s.t_cur - s.t_prev) : 1.0f;
@@ -519,12 +529,12 @@ static void ns_client_apply(DWORD a, int myidx)
         g_ns_last_pos[myidx][0] = pos[0]; g_ns_last_pos[myidx][1] = pos[1]; g_ns_last_pos[myidx][2] = pos[2];
         g_ns_last_ms[myidx] = now; g_ns_last_actor[myidx] = a;
     }
-    ns_sync_anim(a, 0, s.cur.anim0);
-    ns_sync_anim(a, 1, s.cur.anim1);
-    *(BYTE *)(DWORD_PTR)(a + 0x154) = (s.cur.flags & NSF_B154) ? 1 : 0;
-    *(DWORD *)(DWORD_PTR)(a + 0x11C) = s.cur.state;
+    ns_sync_anim(a, 0, an0);
+    ns_sync_anim(a, 1, an1);
+    *(BYTE *)(DWORD_PTR)(a + 0x154) = (fl & NSF_B154) ? 1 : 0;
+    *(DWORD *)(DWORD_PTR)(a + 0x11C) = st;
     ctl = *(DWORD *)(DWORD_PTR)(a + 0x16C);
-    if (ctl) { *(float *)(DWORD_PTR)(ctl + 0x144) = s.cur.aspd0; *(float *)(DWORD_PTR)(ctl + 0x148) = s.cur.aspd1; }
+    if (ctl) { *(float *)(DWORD_PTR)(ctl + 0x144) = sp0; *(float *)(DWORD_PTR)(ctl + 0x148) = sp1; }
     if (s.cur.weapon < 4 && *(DWORD *)(DWORD_PTR)(a + 0x174 + 4 * s.cur.weapon)) *(DWORD *)(DWORD_PTR)(a + 0x188) = s.cur.weapon;
     /* shots: one trigger pull per frame until caught up with the host's counter */
     if (!s.shots_init) { g_ns_slot[idx].shots_done = s.cur.shots; g_ns_slot[idx].shots_init = 1; }
@@ -775,12 +785,12 @@ static void __cdecl ns_after_move(DWORD actor)
         plog("npc sync %s: snapshots tx %ld rx %ld, records rx %ld, name mismatches %ld, hits tx %ld rx %ld applied %ld, "
              "deaths replayed %ld, NPC damage dropped %ld, matched %ld unmatched %ld, slot resets %ld, animation changes %ld, "
              "shots tx %ld rx %ld fired %ld, moved by others %ld (max %.1f m), target jumps %ld, back-steps %ld, past newest %ld of %ld, "
-             "delay %ld ms, snapshot every %.0f ms, %.1f fps, applies outside the update %ld, states forced to 0 %ld, "
+             "delay %ld ms (animation from history %ld), snapshot every %.0f ms, %.1f fps, applies outside the update %ld, states forced to 0 %ld, "
              "updates driven %ld (no apply %ld, faults %ld), bodies refreshed %ld (stale npc %ld, player %ld, max %.1f m), root motion stripped %ld, peer %s",
              g_ns_host ? "host" : "client", g_ns_tx_snap, g_ns_rx_snap, g_ns_rx_rec, g_ns_bad_name, g_ns_hits_tx,
              g_ns_hits_rx, g_ns_hits_applied, g_ns_deaths_replayed, g_ns_dropped_npc_dmg, g_ns_mapped, g_ns_unmapped, g_ns_slot_resets, g_ns_anim_calls,
              g_ns_shots_tx, g_ns_shots_rx, g_ns_shots_fired, g_ns_drift_n, g_ns_drift_max, g_ns_jump_n, g_ns_rev_n, g_ns_clamp_n, g_ns_apply_n,
-             g_ns_delay, g_ns_snap_iv, fps, g_ns_pass_n, g_ns_state_fix_n, g_ns_drive_n, g_ns_drive_miss, g_ns_drive_fault, g_ns_body_n, g_ns_body_stale, g_ns_pl_body_stale, g_ns_body_max, g_ns_root_n, g_ns_have_peer ? "yes" : "no");
+             g_ns_delay, g_ns_anim_delayed, g_ns_snap_iv, fps, g_ns_pass_n, g_ns_state_fix_n, g_ns_drive_n, g_ns_drive_miss, g_ns_drive_fault, g_ns_body_n, g_ns_body_stale, g_ns_pl_body_stale, g_ns_body_max, g_ns_root_n, g_ns_have_peer ? "yes" : "no");
     }
 }
 /* host: an NPC weapon fired */
@@ -934,8 +944,8 @@ static void ns_on_packet(const char *buf, int n, const struct sockaddr_in *from)
                 float iv = (float)(h->ms - last_hms);
                 g_ns_snap_iv += (iv - g_ns_snap_iv) * 0.1f;
                 /* two intervals plus margin: a slow host frame must not run the history dry */
-                g_ns_delay = (LONG)(g_ns_snap_iv * 2.5f + 20.0f);
-                if (g_ns_delay < 100) g_ns_delay = 100;
+                g_ns_delay = (LONG)(g_ns_snap_iv * 2.0f + 25.0f);
+                if (g_ns_delay < 90) g_ns_delay = 90;
                 if (g_ns_delay > 400) g_ns_delay = 400;
             }
             last_hms = h->ms;
@@ -968,6 +978,8 @@ static void ns_on_packet(const char *buf, int n, const struct sockaddr_in *from)
                 hs->hms = h->ms;
                 for (q = 0; q < 9; q++) hs->rot[q] = r[i].rot[q];
                 for (q = 0; q < 3; q++) hs->pos[q] = r[i].pos[q];
+                hs->a0 = r[i].anim0; hs->a1 = r[i].anim1; hs->s0 = r[i].aspd0; hs->s1 = r[i].aspd1;
+                hs->state = r[i].state; hs->flags = r[i].flags;
                 s->hhead = (s->hhead + 1) % NS_HIST;
                 if (s->hn < NS_HIST) s->hn++;
             nohist:;

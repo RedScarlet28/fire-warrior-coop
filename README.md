@@ -30,7 +30,6 @@ Working:
 - A launcher handles host / join, player name, windowed mode, level, difficulty and debug options.
 
 Known issues / to do:
-- Coloured key pickups can't be picked up in co-op. Use Ctrl+F7 to get past locked doors.
 - Running speed in co-op differs from stock deathmatch. Co-op move packets carry no turn or
   move-direction input.
 - Only tested on one PC (loopback). Play over the internet needs UDP ports forwarded (see below).
@@ -62,13 +61,16 @@ Known issues / to do:
 Network: the host needs UDP ports **3658, 6500 and 6510** open / forwarded. On a LAN nothing is
 needed.
 
-Hotkeys (when `hotkeys=1`): F5 teleport to the other player, F6 lift 2 m, Ctrl+F6 noclip,
+Hotkeys (when `hotkeys=1`): F5 teleport to the other player, F6 lift 2 m, Ctrl+F5 collect all keys,
+Ctrl+F6 noclip,
 Ctrl+F7 unlock all doors, Ctrl+F8 next level (host), Ctrl+F9 god mode,
 Ctrl+F10 infinite ammo, Ctrl+F11 one-shot kills, Ctrl+F12 status line in the log.
 
-Ctrl+F7 (console: `doors`) is a toggle for the coloured keys from Part 2 on, which can't be picked
-up in co-op yet: while it is on, every locked door opens as if you had the key. It works per copy,
-so both players should press it. Turn it off again if a door that should stay shut opens too early.
+Coloured keys can be picked up in co-op: the first player to touch one gets it (with its message
+and mission script), and the other players hold it too. If you are stuck at a locked door anyway,
+Ctrl+F5 (console: `keys`) collects every key in the level at once, and Ctrl+F7 (console: `doors`)
+is a toggle that lets every locked door open as if you had the key. Both work per copy, so press
+them on each player's game. Turn Ctrl+F7 off again if a door that should stay shut opens too early.
 
 Ctrl+F6 (console: `noclip`) toggles noclip for your own player: you fly through walls with
 W/A/S/D, Space (up), C (down) and Shift (fast). God mode is on while you fly and for 3 s after.

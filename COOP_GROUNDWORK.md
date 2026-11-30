@@ -902,3 +902,29 @@ for the local player: the game's move is discarded; every exact x/z copy of the 
 focused), forward = actor matrix row 2 (x, z), sign learned from the game's own walk while only W
 is held. CHEAT_INVULNERABLE set while flying, cleared 3 s after unless it was on before.
 Plain F5/F6 now ignore presses with Ctrl held. Smoke-tested at the menu only.
+
+
+## Test 60 (2026-11-30): keys could not be picked up - root cause and fix
+Test 58/59 (L01_b): noclip works; the blue key still lies there; Ctrl+F7 did not open every door.
+Root cause: the single-player pickup handler (cAIPlayer slot 69, 0x46FB00) switches on the pickup
+type +0x11C (table 0x46FCB4: 1 -> ctrl->vt[0x40] key, 3 health, 4 weapon, 5 grenade, 6 ...); the
+network one (cAIMultiPlayer slot 69, 0x46BF60, table 0x46BFDC) only handles types 3..7, so a key
+(cKeyPickup sets +0x11C = 1 in 0x4C9180) is never picked up in a network game. Pickups in range:
+FUN_004CA490(0x7D3010 list, actor) with FUN_004C7440 (timer +0x130 == 0, distance).
+Fix: hook 0x46BF80 (8B 83 1C 01 00 00, ebx pickup, esi controller): type 1 -> key_touch. First
+toucher runs ctrl->vt[0x40] (0x46E770: slot ctrl+0x34+colour*4, key script desc+0x30 through
+pickup->vt[0xB4], HUD message); every other player controller gets the slot; the pickup's timer
++0x130 is set to 1e9 so it is not touched again. Ctrl+F5 / console `keys` walks the pickup list
+([0x7D3010+8] head, node [0] next, [8] object) and gives every key to the local player.
+Not play-tested yet: whether the pickup model disappears after the pickup, and whether a key
+picked up on one copy opens the door on the other.
+
+## Test 61 (2026-11-30): keys work; client NPCs still slide a little
+Keys confirmed working in co-op. Client status: delay 178 ms, snapshot every 63 ms, past newest
+7777 of 2.33M applies, 1595 animation changes. Cause of the remaining slide: the position is shown
+g_ns_delay behind the host, but the animation layers, animation speeds, state and +0x154 were
+taken from the newest record - the legs stopped (idle) while the body still glided toward the
+stop point, and walked before the body moved. Fix: history samples carry anim0/anim1, aspd0/1,
+state and flags; the client applies them from the sample nearest the shown moment (A if t < 0.5,
+else B). Render delay now 2.0 x snapshot interval + 25 ms (min 90, was 2.5x + 20, min 100).
+Status line: "animation from history N". Not play-tested yet.
