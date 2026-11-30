@@ -11,8 +11,11 @@ static const char *const g_levels[21] = {
     "L00  Basic Training", "L01_a  The Drop", "L01_b", "L02", "L03_a", "L03_b", "L04",
     "L05_a", "L05_b", "L06", "L07", "L08", "L09", "L10", "L11", "L12", "L13", "L14",
     "L15_a", "L15_b", "L16  The Face of Chaos" };
+/* coop.ini difficulty (host decides): NPC damage on players and NPC health, see npc_sync.inc */
+static const char *const g_diff[5] = { "Easy", "Normal", "Hard", "Very hard", "Insane" };
+static const char *const g_diff_key[5] = { "easy", "normal", "hard", "veryhard", "insane" };
 
-enum { ID_HOST = 100, ID_JOIN, ID_IP, ID_ROOM, ID_NAME, ID_LEVEL, ID_MODE, ID_WINDOWED, ID_DEBUG,
+enum { ID_HOST = 100, ID_JOIN, ID_IP, ID_ROOM, ID_NAME, ID_LEVEL, ID_DIFF, ID_MODE, ID_WINDOWED, ID_DEBUG,
        ID_START, ID_LOCAL, ID_STATUS };
 static char g_dir[MAX_PATH], g_ini[MAX_PATH], g_cfg[MAX_PATH], g_exe[MAX_PATH];
 static HWND g_wnd;
@@ -94,6 +97,7 @@ static void update_enabled(void)
     EnableWindow(GetDlgItem(g_wnd, ID_IP), !host);
     EnableWindow(GetDlgItem(g_wnd, ID_ROOM), host);
     EnableWindow(GetDlgItem(g_wnd, ID_LEVEL), host);
+    EnableWindow(GetDlgItem(g_wnd, ID_DIFF), host);
     SetDlgItemTextA(g_wnd, ID_START, host ? "Host game" : "Join game");
 }
 static void load_settings(void)
@@ -115,6 +119,9 @@ static void load_settings(void)
         if (n && !_strnicmp(g_levels[i], v, n) && (g_levels[i][n] == 0 || g_levels[i][n] == ' '))
             SendDlgItemMessageA(g_wnd, ID_LEVEL, CB_SETCURSEL, i, 0);
     }
+    GetPrivateProfileStringA("coop", "difficulty", "normal", v, sizeof(v), g_ini);
+    SendDlgItemMessageA(g_wnd, ID_DIFF, CB_SETCURSEL, 1, 0);
+    for (i = 0; i < 5; i++) if (!_stricmp(v, g_diff_key[i])) SendDlgItemMessageA(g_wnd, ID_DIFF, CB_SETCURSEL, i, 0);
     GetPrivateProfileStringA("coop", "mode", "coop", v, sizeof(v), g_ini);
     SendDlgItemMessageA(g_wnd, ID_MODE, CB_SETCURSEL, _stricmp(v, "versus") ? 0 : 1, 0);
     xml_get("mWindowed", v, sizeof(v));
@@ -136,6 +143,11 @@ static int save_settings(void)
     strcpy(v, g_levels[i]);
     if ((p = strchr(v, ' ')) != NULL) *p = 0;
     WritePrivateProfileStringA("coop", "level", v, g_ini);
+    i = (int)SendDlgItemMessageA(g_wnd, ID_DIFF, CB_GETCURSEL, 0, 0);
+    if (i < 0 || i > 4) i = 1;
+    WritePrivateProfileStringA("coop", "difficulty", g_diff_key[i], g_ini);
+    WritePrivateProfileStringA("coop", "npc_damage", NULL, g_ini);     /* old manual override */
+    WritePrivateProfileStringA("coop", "npc_health", NULL, g_ini);
     WritePrivateProfileStringA("coop", "mode", SendDlgItemMessageA(g_wnd, ID_MODE, CB_GETCURSEL, 0, 0) == 1 ? "versus" : "coop", g_ini);
     WritePrivateProfileStringA("coop", "debug", dbg ? "1" : "0", g_ini);
     WritePrivateProfileStringA("coop", "trace", dbg ? "1" : "0", g_ini);
@@ -228,6 +240,10 @@ static LRESULT CALLBACK wnd_proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         cb = add("COMBOBOX", "", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 140, y, 230, 400, ID_LEVEL);
         for (i = 0; i < 21; i++) SendMessageA(cb, CB_ADDSTRING, 0, (LPARAM)g_levels[i]);
         y += 32;
+        add("STATIC", "Difficulty (host):", 0, 16, y + 3, 120, 20, 0);
+        cb = add("COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 140, y, 230, 200, ID_DIFF);
+        for (i = 0; i < 5; i++) SendMessageA(cb, CB_ADDSTRING, 0, (LPARAM)g_diff[i]);
+        y += 32;
         add("STATIC", "Mode:", 0, 16, y + 3, 120, 20, 0);
         cb = add("COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP, 140, y, 230, 200, ID_MODE);
         SendMessageA(cb, CB_ADDSTRING, 0, (LPARAM)"Co-op campaign");
@@ -267,7 +283,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     WNDCLASSA wc;
     MSG msg;
     NONCLIENTMETRICSA ncm;
-    RECT r = { 0, 0, 386, 372 };
+    RECT r = { 0, 0, 386, 404 };
     char *p;
     (void)prev; (void)cmd;
     GetModuleFileNameA(NULL, g_dir, MAX_PATH);

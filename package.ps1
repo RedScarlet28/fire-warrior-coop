@@ -16,6 +16,8 @@ Copy-Item "$here\bin\dinput8.dll", "$here\bin\FW_Coop_Launcher.exe" $out
 mode=coop
 ; first level offered in Game Setup (the host picks the level there)
 level=L01_a
+; easy / normal / hard / veryhard / insane: NPC damage on players and NPC health (the host's setting counts)
+difficulty=normal
 ; 1 = logs in coop_logs\, admin console window, state lines (for bug reports)
 debug=0
 console=0

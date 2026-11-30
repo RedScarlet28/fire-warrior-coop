@@ -8,7 +8,7 @@
  *       [coop] level=L01_a   host: replace the MP map in the launch packet with this level
  *                            (empty = keep the map chosen in the menu)
  *              console=1     admin console window (type "help")
- *              hotkeys=1     Ctrl+F9 god, Ctrl+F10 infinite ammo, Ctrl+F11 one-shot kill,
+ *              hotkeys=1     Ctrl+F6 noclip, Ctrl+F7 unlock doors, Ctrl+F9 god, Ctrl+F10 infinite ammo, Ctrl+F11 one-shot kill,
  *                            Ctrl+F12 print status (only while this copy's window has focus)
  *   - the host level override: 0x4DE097 in the cLaunchNetworkPacket constructor (FUN_004de050)
  *     calls the MP settings getter (FUN_0041f430) and copies the 0x90-byte settings block into
@@ -2035,8 +2035,78 @@ static __declspec(naked) void loadout_pool_hook(void)      /* 0x458701: ebx acto
         ret
     }
 }
+/* cAISergeant keeps its squad's controllers in [ctrl+0x13C..] (count +0x134, filled once at
+ * setup, never pruned). On the client a member's controller can be freed while the sergeant
+ * lives (memory refilled with BEBEBEBE); the sergeant's broadcast FUN_00470D10 (message 0x25)
+ * then called through the freed object's vtable and crashed. Drop dead entries first. */
+static int obj_alive(DWORD p)
+{
+    DWORD vt;
+    if (p < 0x10000 || !mem_ok(p, 4)) return 0;
+    vt = *(DWORD *)(DWORD_PTR)p;
+    return vt >= 0x650000 && vt < 0x691000 && mem_ok(vt + 0x80, 4);
+}
+static void __cdecl squad_sanitize(DWORD ctl)
+{
+    static volatile LONG nlog;
+    DWORD n, i, k = 0, *m;
+    if (!ctl || !mem_ok(ctl + 0x134, 0x40)) return;
+    n = *(DWORD *)(DWORD_PTR)(ctl + 0x134);
+    if (n > 14) n = 14;
+    m = (DWORD *)(DWORD_PTR)(ctl + 0x13C);
+    for (i = 0; i < n; i++) {
+        if (obj_alive(m[i])) m[k++] = m[i];
+        else if (InterlockedIncrement(&nlog) <= 20)
+            plog("squad of sergeant controller %08lX: member %lu (%08lX) is gone - removed from the list", ctl, i, m[i]);
+    }
+    *(DWORD *)(DWORD_PTR)(ctl + 0x134) = k;
+}
+static __declspec(naked) void squad_broadcast_hook(void)   /* 0x470D10: ecx sergeant controller */
+{
+    __asm {
+        pushad
+        push ecx
+        call squad_sanitize
+        add esp, 4
+        popad
+        push esi
+        mov esi, ecx
+        mov al, [esi+0Fh]
+        push 470D16h
+        ret
+    }
+}
+/* Locked doors. FUN_004C3E80 (eax = door, only caller the door-open method 0x4C49F0) says
+ * whether a door is locked: door+0x1AC (locked by script) or the descriptor's lock condition
+ * (+0x120 -> +0x94, a named condition the coloured key pickups satisfy). Campaign keys can't be
+ * picked up in co-op, so g_unlock_doors (Ctrl+F7 / "doors") makes every door count as unlocked. */
+static volatile LONG g_unlock_doors;
+static __declspec(naked) void door_lock_hook(void)
+{
+    __asm {
+        cmp dword ptr [g_unlock_doors], 0
+        je  locked_check
+        xor al, al
+        ret
+    locked_check:
+        mov cl, [eax+1ACh]
+        push 4C3E86h
+        ret
+    }
+}
+static void toggle_doors(void)
+{
+    LONG v = !InterlockedCompareExchange(&g_unlock_doors, 0, 0);
+    InterlockedExchange(&g_unlock_doors, v);
+    say("locked doors: %s", v ? "UNLOCKED (every door opens, keys not needed)" : "normal");
+    plog("door unlock %s", v ? "on" : "off");
+}
 static void install_fire_mode_calls(void)
 {
+    static const BYTE dl_old[6] = { 0x8A, 0x88, 0xAC, 0x01, 0x00, 0x00 };
+    install_jmp(0x4C3E80, dl_old, 6, (void *)door_lock_hook, "locked doors: unlock toggle (Ctrl+F7)");
+    static const BYTE sq_old[6] = { 0x56, 0x8B, 0xF1, 0x8A, 0x46, 0x0F };
+    install_jmp(0x470D10, sq_old, 6, (void *)squad_broadcast_hook, "sergeant squad message: skip freed members");
     static const BYTE lp_old[6] = { 0x8B, 0xF0, 0x33, 0xC0, 0x85, 0xC9 };
     install_jmp(0x458701, lp_old, 6, (void *)loadout_pool_hook, "spawn loadout: own weapon pool for remote players");
     install_weapon_pools();
@@ -2655,6 +2725,109 @@ static void do_teleport(void)
     arm_watch(me + 0x34, "teleport"); g_tp_check_ms = GetTickCount();
 }
 static void ensure_netlist(void);
+/* Noclip (Ctrl+F6 / console "noclip"). Runs right after the local player's own move each frame
+ * (ns_after_move, 0x459F71): the game's move (walking, gravity, collision) is thrown away and the
+ * player is put at our own fly position. The position lives in several exact copies (teleport
+ * tests 42/43: actor+0x34, more in the actor and in the motion model [actor+0x170]); every copy
+ * with the same x/z (y within 2.5 m) in those two blocks is shifted, plus the previous-frame
+ * position +0x78. Keys (window focused): W/S forward/back, A/D strafe, Space up, C down, Shift
+ * fast. Forward = the actor's facing (matrix row 2 at actor+4), sign learned from the game's own
+ * walk while only W is held. God mode is on while flying and 3 s after. */
+static volatile LONG g_noclip;
+static int g_nc_init, g_nc_sign = 1, g_nc_had_god, g_nc_votes;
+static float g_nc_pos[3];
+static DWORD g_nc_actor, g_nc_off_ms;
+static LARGE_INTEGER g_nc_t;
+static DWORD *cheat_flags(void);
+static int our_window_focused(void);
+static void nc_shift(DWORD base, DWORD len, const float *cur, const float *d)
+{
+    DWORD x = *(const DWORD *)&cur[0], z = *(const DWORD *)&cur[2], *w, *we;
+    if (!base || !mem_ok(base, len)) return;
+    w = (DWORD *)(DWORD_PTR)base; we = (DWORD *)(DWORD_PTR)(base + len - 12);
+    for (; w <= we; w++) {
+        float *f = (float *)w;
+        if (*w != x || w[2] != z || fabs(f[1] - cur[1]) > 2.5f) continue;
+        f[0] += d[0]; f[1] += d[1]; f[2] += d[2];
+        w += 2;
+    }
+}
+static int key_dn(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+static void noclip_after_move(DWORD actor)
+{
+    DWORD mis = rd(0x7BE7E0), *cf;
+    float cur[3], d[3], *m, *mp, fw[3], rt[3], len, dt, sp, v[3];
+    LARGE_INTEGER now, fq;
+    if (!g_noclip) {
+        if (g_nc_off_ms && GetTickCount() - g_nc_off_ms > 3000) {
+            g_nc_off_ms = 0;
+            if (!g_nc_had_god && (cf = cheat_flags())) InterlockedAnd((volatile LONG *)cf, ~(LONG)CHEAT_INVULNERABLE);
+        }
+        g_nc_init = 0;
+        return;
+    }
+    if (!mis || actor != rd(mis + 0x4F8) || !mem_ok(actor, 0x800)) return;
+    m = (float *)(DWORD_PTR)(actor + 0x34); mp = (float *)(DWORD_PTR)(actor + 0x78);
+    cur[0] = m[0]; cur[1] = m[1]; cur[2] = m[2];
+    QueryPerformanceCounter(&now); QueryPerformanceFrequency(&fq);
+    if (!g_nc_init || g_nc_actor != actor) {
+        g_nc_init = 1; g_nc_actor = actor; g_nc_t = now; g_nc_votes = 0;
+        g_nc_pos[0] = cur[0]; g_nc_pos[1] = cur[1]; g_nc_pos[2] = cur[2];
+        plog("noclip: start at (%.1f %.1f %.1f)", cur[0], cur[1], cur[2]);
+        return;
+    }
+    dt = (float)(now.QuadPart - g_nc_t.QuadPart) / (float)fq.QuadPart;
+    g_nc_t = now;
+    if (dt > 0.1f) dt = 0.1f;
+    if (dt < 0) dt = 0;
+    {
+        float *mx = (float *)(DWORD_PTR)(actor + 4);
+        fw[0] = mx[8]; fw[1] = 0; fw[2] = mx[10];
+        len = (float)sqrt(fw[0] * fw[0] + fw[2] * fw[2]);
+        if (len < 1e-4f) { fw[0] = 0; fw[2] = 1; len = 1; }
+        fw[0] /= len; fw[2] /= len;
+    }
+    v[0] = v[1] = v[2] = 0;
+    if (our_window_focused()) {
+        int kw = key_dn('W'), ks = key_dn('S'), ka = key_dn('A'), kd = key_dn('D');
+        /* learn which way "forward" is from the game's own walk (only W held, moved > 2 cm) */
+        if (kw && !ks && !ka && !kd && g_nc_votes < 40) {
+            float gx = cur[0] - g_nc_pos[0], gz = cur[2] - g_nc_pos[2], dot = gx * fw[0] + gz * fw[2];
+            if (gx * gx + gz * gz > 0.0004f) {
+                int sg = dot >= 0 ? 1 : -1;
+                g_nc_votes++;
+                if (sg != g_nc_sign) { plog("noclip: forward is %s the facing row", sg > 0 ? "along" : "against"); g_nc_sign = sg; }
+            }
+        }
+        fw[0] *= (float)g_nc_sign; fw[2] *= (float)g_nc_sign;
+        rt[0] = fw[2]; rt[1] = 0; rt[2] = -fw[0];
+        if (kw) { v[0] += fw[0]; v[2] += fw[2]; }
+        if (ks) { v[0] -= fw[0]; v[2] -= fw[2]; }
+        if (kd) { v[0] += rt[0]; v[2] += rt[2]; }
+        if (ka) { v[0] -= rt[0]; v[2] -= rt[2]; }
+        if (key_dn(VK_SPACE)) v[1] += 1;
+        if (key_dn('C')) v[1] -= 1;
+        sp = key_dn(VK_SHIFT) ? 24.0f : 8.0f;
+        len = (float)sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (len > 1e-4f) { g_nc_pos[0] += v[0] / len * sp * dt; g_nc_pos[1] += v[1] / len * sp * dt; g_nc_pos[2] += v[2] / len * sp * dt; }
+    }
+    d[0] = g_nc_pos[0] - cur[0]; d[1] = g_nc_pos[1] - cur[1]; d[2] = g_nc_pos[2] - cur[2];
+    nc_shift(actor, 0x800, cur, d);                     /* includes +0x34 */
+    nc_shift(rd(actor + 0x170), 0x800, cur, d);         /* motion model */
+    m[0] = g_nc_pos[0]; m[1] = g_nc_pos[1]; m[2] = g_nc_pos[2];
+    mp[0] = g_nc_pos[0]; mp[1] = g_nc_pos[1]; mp[2] = g_nc_pos[2];
+    if ((cf = cheat_flags()) && !(*cf & CHEAT_INVULNERABLE)) InterlockedOr((volatile LONG *)cf, (LONG)CHEAT_INVULNERABLE);
+}
+static void toggle_noclip(void)
+{
+    DWORD *cf = cheat_flags();
+    LONG v = !g_noclip;
+    if (v) { g_nc_had_god = cf && (*cf & CHEAT_INVULNERABLE); g_nc_off_ms = 0; g_nc_init = 0; }
+    else g_nc_off_ms = GetTickCount();
+    InterlockedExchange(&g_noclip, v);
+    say("noclip %s", v ? "ON (W/A/S/D move, Space up, C down, Shift fast; god mode while flying)" : "OFF (god mode ends in 3 s)");
+    plog("noclip %s", v ? "on" : "off");
+}
 static void game_thread_tick(void)
 {
     static DWORD last;
@@ -2668,6 +2841,7 @@ static void key_pressed(int f)          /* 5 = F5, 6 = F6 */
     static DWORD last[16];
     DWORD now = GetTickCount();
     if (f < 0 || f > 15 || now - last[f] < 300) return;   /* three key sources: one press */
+    if (GetAsyncKeyState(VK_CONTROL) & 0x8000) return;    /* Ctrl+F5/F6 are other hotkeys */
     last[f] = now;
     plog("hotkey F%d", f);
     if (f == 5) tp_request(1);
@@ -3696,9 +3870,9 @@ static void admin_command(char *line)
     if (!cmd) return;
     plog("[admin] command: %s %s", cmd, arg ? arg : "");
     if (!_stricmp(cmd, "help")) {
-        say("commands: status | level <name>|off | levels | god | ammo | oneshot | flags <hex>");
+        say("commands: status | level <name>|off | levels | god | ammo | oneshot | doors | noclip | flags <hex>");
         say("          tp (to the other player) | up [m] | goto x y z | pos | npcdmg <x>");
-        say("hotkeys (this window focused): F5 tp, F6 up, Ctrl+F9 god, Ctrl+F10 ammo, Ctrl+F11 oneshot, Ctrl+F12 status");
+        say("hotkeys (this window focused): F5 tp, F6 up, Ctrl+F6 noclip, Ctrl+F7 doors, Ctrl+F9 god, Ctrl+F10 ammo, Ctrl+F11 oneshot, Ctrl+F12 status");
         say("level: host only, set before you start the match (lobby -> start)");
         say("next | warp <level> | restart: host, during the match - both copies change level (Ctrl+F8 = next)");
     } else if (!_stricmp(cmd, "next") || !_stricmp(cmd, "restart")) {
@@ -3742,6 +3916,10 @@ static void admin_command(char *line)
         say("co-op level set to %s (saved to coop.ini)", g_level[0] ? g_level : "(off)");
     } else if (!_stricmp(cmd, "levels")) {
         list_levels();
+    } else if (!_stricmp(cmd, "noclip") || !_stricmp(cmd, "fly")) {
+        toggle_noclip();
+    } else if (!_stricmp(cmd, "doors") || !_stricmp(cmd, "keys")) {
+        toggle_doors();
     } else if (!_stricmp(cmd, "god")) {
         toggle_cheat(CHEAT_INVULNERABLE, "god");
     } else if (!_stricmp(cmd, "ammo")) {
@@ -3844,6 +4022,18 @@ static DWORD WINAPI hotkey_thread(LPVOID unused)
                 if (camp_index(cur) >= 0) coop_request_level(camp_next(cur));
             }
             w8 = n8;
+        }
+        {
+            static int w7;
+            int n7 = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_F7) & 0x8000) && our_window_focused();
+            if (n7 && !w7) toggle_doors();
+            w7 = n7;
+        }
+        {
+            static int w6c;
+            int n6c = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_F6) & 0x8000) && our_window_focused();
+            if (n6c && !w6c) toggle_noclip();
+            w6c = n6c;
         }
     }
 }

@@ -27,9 +27,10 @@ Working:
 - Each player has their own weapons, including pickups (no shared weapon objects).
 - Remote players move and face the right way, gun included.
 - Mission scripts run once per player; no frame-rate loss from duplicated scripts.
-- A launcher handles host / join, player name, windowed mode, level and debug options.
+- A launcher handles host / join, player name, windowed mode, level, difficulty and debug options.
 
 Known issues / to do:
+- Coloured key pickups can't be picked up in co-op. Use Ctrl+F7 to get past locked doors.
 - Running speed in co-op differs from stock deathmatch. Co-op move packets carry no turn or
   move-direction input.
 - Only tested on one PC (loopback). Play over the internet needs UDP ports forwarded (see below).
@@ -61,8 +62,16 @@ Known issues / to do:
 Network: the host needs UDP ports **3658, 6500 and 6510** open / forwarded. On a LAN nothing is
 needed.
 
-Hotkeys (when `hotkeys=1`): Ctrl+F8 next level (host), Ctrl+F9 god mode, Ctrl+F10 infinite ammo,
-Ctrl+F11 one-shot kills, Ctrl+F12 status line in the log.
+Hotkeys (when `hotkeys=1`): F5 teleport to the other player, F6 lift 2 m, Ctrl+F6 noclip,
+Ctrl+F7 unlock all doors, Ctrl+F8 next level (host), Ctrl+F9 god mode,
+Ctrl+F10 infinite ammo, Ctrl+F11 one-shot kills, Ctrl+F12 status line in the log.
+
+Ctrl+F7 (console: `doors`) is a toggle for the coloured keys from Part 2 on, which can't be picked
+up in co-op yet: while it is on, every locked door opens as if you had the key. It works per copy,
+so both players should press it. Turn it off again if a door that should stay shut opens too early.
+
+Ctrl+F6 (console: `noclip`) toggles noclip for your own player: you fly through walls with
+W/A/S/D, Space (up), C (down) and Shift (fast). God mode is on while you fly and for 3 s after.
 
 ### coop.ini
 
@@ -70,6 +79,7 @@ Ctrl+F11 one-shot kills, Ctrl+F12 status line in the log.
 |---|---|
 | `mode` | `coop` = campaign levels and level flow; `versus` = stock multiplayer, no level override |
 | `level` | First level offered in Game Setup (e.g. `L01_a`) |
+| `difficulty` | `easy` / `normal` / `hard` / `veryhard` / `insane`: NPC damage on players (x1.5 / 2.5 / 3.5 / 5 / 7) and NPC health (x0.75 / 1 / 1.5 / 2 / 3). The host's setting counts. `npc_damage` / `npc_health` override the preset |
 | `debug` | 1 = detailed logs in `coop_logs\`, bone / packet diagnostics |
 | `console` | 1 = admin console window (`help` lists commands: next, warp, restart, ...) |
 | `trace` | 1 = trace mission scripts, crash reports with object names, failed file opens |
@@ -78,7 +88,7 @@ Ctrl+F11 one-shot kills, Ctrl+F12 status line in the log.
 | `patches` | 0 = log only (the proxy changes nothing), 1 = all co-op patches |
 | `background` | 1 = keep running when the window is not focused (needed for two copies on one PC) |
 | `player_flip` | 1 = turn remote players half a turn (fixes their reversed facing in campaign levels) |
-| `npc_sync`, `npc_damage`, `sync_host`, `sync_port` | NPC sync channel settings (defaults are fine) |
+| `npc_sync`, `sync_host`, `sync_port` | NPC sync channel settings (defaults are fine) |
 
 ## Building
 

@@ -873,3 +873,32 @@ New proxy parts: `proxy\coop_levels.inc` (level list, file generators) and `prox
 
 ## Test 56 - remote body faces right; its gun still points backwards
 - The carried weapons are placed from the bones right after the update's bone build (0x459FE9 loop over +0x174), so a draw-time flip moved only the body. The half turn now also happens at the update's bone build: call at 0x459FE4 -> ns_bone_build (pi on the matrix for remote player actors), and the draw-time rebuild applies it before the stale check.
+
+## Test 57 (remote player's log) - crash near the end of L09b; some kills T-pose
+- Crash: C0000005 at 0x470D44 reading 0xBEBEBF3E on the client. FUN_00470D10 (cAISergeant) sends message 0x25 to every squad member controller in [ctrl+0x13C..] (count +0x134); one member had been freed (BEBEBEBE fill). The list is filled once (0x470B87) and never pruned. Fix: hook at 0x470D10 drops entries whose vtable is not in .rdata before the loop.
+- T-pose kills: dormant NPCs on the client are not updated by the game; the driver skipped dead ones, so the replayed death never animated. The driver now keeps running a corpse's update for 8 s after the death is seen (logged: "driving #N's death animation (state, layers)").
+- Difficulty: coop.ini `difficulty` easy/normal/hard/veryhard/insane -> NPC damage on players x1.5/2.5/3.5/5/7 and NPC health x0.75/1/1.5/2/3 (host scales each NPC's +0x1A8 once, in the snapshot loop). `npc_damage` / `npc_health` override. Launcher has a Difficulty (host) dropdown and clears the old overrides.
+
+
+## Test 58 (2026-11-29): coloured keys can't be picked up -> door unlock toggle
+
+Report: in Part 2 the coloured keys show but neither host nor client can pick them up, so locked
+doors block progress. Findings: cKeyPickup (vt 0x681BBC) is received by cAIMultiPlayer vt+0x40
+(0x46E770: ctrl[0x34+color*4] = pickup, pickup->vt[0xB4], HUD "picked up key"); root cause of the
+missing pickup not found yet. Door lock check FUN_004C3E80 (eax = door, single caller door-open
+0x4C49F0 at 0x4C4A18): locked if door+0x1AC, or if the descriptor (+0x120) lock condition name at
++0x94 resolves false (table 0x7BE7D8, FUN_0040BE80, obj->vt[1]). Locked doors play +0x90 sound.
+Fix: hook 0x4C3E80 (8A 88 AC 01 00 00); with g_unlock_doors set it returns "not locked".
+Ctrl+F7 / console `doors` toggles it per copy. Installed and the patch logs as installed; not
+play-tested.
+
+
+## Test 59 (2026-11-30): noclip
+No noclip / fly cheat in the exe (only cMotionModelFlyer / cMotionModelLevelViewer classes).
+Added: Ctrl+F6 / console `noclip` (`fly`). In ns_after_move (0x459F71, after the actor's own move)
+for the local player: the game's move is discarded; every exact x/z copy of the position (y within
+2.5 m) in actor+0..0x800 and [actor+0x170]+0..0x800 is shifted to our fly position, +0x34 and
++0x78 (previous frame) set. Movement from W/A/S/D/Space/C/Shift (GetAsyncKeyState, window
+focused), forward = actor matrix row 2 (x, z), sign learned from the game's own walk while only W
+is held. CHEAT_INVULNERABLE set while flying, cleared 3 s after unless it was on before.
+Plain F5/F6 now ignore presses with Ctrl held. Smoke-tested at the menu only.

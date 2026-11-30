@@ -43,6 +43,9 @@ typedef struct { DWORD id; WORD idx, kind; DWORD name; LONG damage; } ns_hit;
 
 static int g_ns_enabled = 1, g_ns_port = 6510, g_ns_host;     /* g_ns_host: 1 host, 0 client */
 static float g_npc_dmg_mult = 2.5f;          /* coop.ini npc_damage (NPC hits on players) */
+static float g_npc_hp_mult = 1.0f;           /* coop.ini npc_health (NPC health, host) */
+static DWORD g_ns_hp_done[NS_MAX];           /* host: actor whose health was scaled, per slot */
+static DWORD g_ns_dead_ms[NS_MAX], g_ns_dead_actor[NS_MAX];  /* client: when the death was seen */
 static char g_ns_host_ip[64];
 static SOCKET g_ns_sock = INVALID_SOCKET;
 static struct sockaddr_in g_ns_peer;          /* host: the client (once heard); client: the host */
@@ -256,6 +259,13 @@ static void ns_host_snapshot(void)
     for (i = NS_FIRST; i < g_ns_n; i++) {
         DWORD a = g_ns_list[i];
         if (!a) continue;
+        if (g_ns_hp_done[i] != a && !*(BYTE *)(DWORD_PTR)(a + 0x1B0) && *(LONG *)(DWORD_PTR)(a + 0x1A8) > 0) {
+            g_ns_hp_done[i] = a;                       /* difficulty: once per character */
+            if (g_npc_hp_mult != 1.0f) {
+                LONG hp = (LONG)(*(LONG *)(DWORD_PTR)(a + 0x1A8) * g_npc_hp_mult + 0.5f);
+                *(LONG *)(DWORD_PTR)(a + 0x1A8) = hp > 0 ? hp : 1;
+            }
+        }
         ns_fill(&rec[cnt++], a, (int)i);
         if (cnt == NS_PER_DGRAM) {
             sh->level = lvl; sh->snap = g_ns_snap_id; sh->part = part++; sh->count = cnt;
@@ -434,6 +444,7 @@ static void ns_client_apply(DWORD a, int myidx)
     if (s.cur.name != ns_hash_at(myidx)) { InterlockedIncrement(&g_ns_bad_name); g_ns_map_dirty = 1; return; }
     *(BYTE *)(DWORD_PTR)(a + 0x200) = (s.cur.flags & NSF_VISIBLE) ? 1 : 0;
     if (s.cur.flags & NSF_DEAD) {
+        if (g_ns_dead_actor[myidx] != a) { g_ns_dead_actor[myidx] = a; g_ns_dead_ms[myidx] = now; }
         if (!*(BYTE *)(DWORD_PTR)(a + 0x1B0) && g_ns_slot[idx].dead_done != a) {
             g_ns_slot[idx].dead_done = a;
             *(LONG *)(DWORD_PTR)(a + 0x1A8) = s.cur.health > 0 ? 0 : s.cur.health;
@@ -540,17 +551,25 @@ static DWORD __cdecl ns_should_think(DWORD actor)
 }
 /* 0x459F71 hook: after the actor's movement step */
 static void game_thread_tick(void);
+static void noclip_after_move(DWORD actor);
 /* Client: the game leaves dormant characters out of its update (the host's encounter triggers
  * woke the human squads; the client's copies of those triggers never fire), so their body
  * transform and animation clock never ran - only the position moved (pop back, sliding legs).
  * Run their own actor update (cActor vtable 3); the AI think inside stays off for them. */
+static volatile LONG g_ns_corpse_n;
 static int ns_drive_update(DWORD a, int i)
 {
     int h = g_ns_map[i], before = g_ns_upd_ms[i];
     DWORD fn;
     if (h < 0 || g_ns_no_drive[i] || !g_ns_slot[h].have) return 0;
-    if ((g_ns_slot[h].cur.flags & NSF_DEAD) || g_ns_slot[h].cur.state != 0) return 0;
-    if (*(BYTE *)(DWORD_PTR)(a + 0x1B0)) return 0;
+    if ((g_ns_slot[h].cur.flags & NSF_DEAD) || *(BYTE *)(DWORD_PTR)(a + 0x1B0)) {
+        /* a character the game does not update here never played its death animation (T-pose):
+         * keep running its update for 8 s after the death so the animation plays and settles */
+        if (g_ns_dead_actor[i] != a || GetTickCount() - g_ns_dead_ms[i] > 8000) return 0;
+        if (InterlockedIncrement(&g_ns_corpse_n) <= 10)
+            plog("npc sync: driving #%d's death animation (state %ld, layers %ld %ld)", i,
+                 *(LONG *)(DWORD_PTR)(a + 0x11C), *(LONG *)(DWORD_PTR)(a + 0x148), *(LONG *)(DWORD_PTR)(a + 0x14C));
+    } else if (g_ns_slot[h].cur.state != 0) return 0;
     fn = *(DWORD *)(DWORD_PTR)(*(DWORD *)(DWORD_PTR)a + 0xC);
     if (fn != 0x4597C0) { g_ns_no_drive[i] = 1; return 0; }        /* only plain cActor updates */
     __try {
@@ -644,6 +663,7 @@ static void __cdecl ns_after_move(DWORD actor)
             }
         }
     }
+    noclip_after_move(actor);
     game_thread_tick();
     if (now - last_ppos >= 200 && g_ns_have_peer && *(volatile DWORD *)VA_GAME_TYPE == 4) { last_ppos = now; ns_send_ppos(); }
     if (!ns_active()) return;
@@ -1013,11 +1033,22 @@ static void ns_start(void)
     g_ns_enabled = GetPrivateProfileIntA("coop", "npc_sync", 1, g_ini);
     g_ns_port = GetPrivateProfileIntA("coop", "sync_port", 6510, g_ini);
     {
-        char v[32];
-        GetPrivateProfileStringA("coop", "npc_damage", "2.5", v, sizeof(v), g_ini);
-        g_npc_dmg_mult = (float)atof(v);
-        if (g_npc_dmg_mult <= 0) g_npc_dmg_mult = 1.0f;
-        plog("npc damage multiplier on players: %.2f (coop.ini npc_damage)", g_npc_dmg_mult);
+        /* difficulty (the host's setting decides): NPC damage on players / NPC health.
+         * npc_damage / npc_health in coop.ini override the preset when present. */
+        static const struct { const char *k; float dmg, hp; } dt[5] = {
+            { "easy", 1.5f, 0.75f }, { "normal", 2.5f, 1.0f }, { "hard", 3.5f, 1.5f },
+            { "veryhard", 5.0f, 2.0f }, { "insane", 7.0f, 3.0f } };
+        char v[32], d[32];
+        int k, pick = 1;
+        GetPrivateProfileStringA("coop", "difficulty", "normal", d, sizeof(d), g_ini);
+        for (k = 0; k < 5; k++) if (!_stricmp(d, dt[k].k)) pick = k;
+        g_npc_dmg_mult = dt[pick].dmg; g_npc_hp_mult = dt[pick].hp;
+        GetPrivateProfileStringA("coop", "npc_damage", "", v, sizeof(v), g_ini);
+        if (v[0] && atof(v) > 0) g_npc_dmg_mult = (float)atof(v);
+        GetPrivateProfileStringA("coop", "npc_health", "", v, sizeof(v), g_ini);
+        if (v[0] && atof(v) > 0) g_npc_hp_mult = (float)atof(v);
+        plog("difficulty %s: NPC damage on players x%.2f, NPC health x%.2f (the host's values count)",
+             dt[pick].k, g_npc_dmg_mult, g_npc_hp_mult);
     }
     InitializeCriticalSection(&g_ns_cs);
     { int i; for (i = 0; i < NS_MAX; i++) g_ns_map[i] = -1; }
