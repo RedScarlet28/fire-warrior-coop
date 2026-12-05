@@ -1,5 +1,7 @@
 # Fire Warrior Co-op
 
+![Fire Warrior co-op gameplay](media/coop-showcase.gif)
+
 Campaign co-op for **Warhammer 40,000: Fire Warrior** (PC, GOG version), played over the game's
 own LAN / direct-IP multiplayer.
 
